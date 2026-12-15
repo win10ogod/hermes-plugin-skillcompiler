@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-plugin-skillcompiler"
+version = "1.0.0"
+description = "Hybrid skill compilation and program reuse for Hermes Agent"
+requires-python = ">=3.11,<3.15"
+license = {file = "LICENSE"}
+readme = "README.md"
+dependencies = []
+
+[project.entry-points."hermes_agent.plugins"]
+skillcompiler = "hermes_plugin_skillcompiler:register"
+
+[tool.setuptools]
+include-package-data = false
+packages = ["skillcompiler", "hermes_plugin_skillcompiler"]
+package-dir = {hermes_plugin_skillcompiler = "."}
+
+[tool.setuptools.package-data]
+hermes_plugin_skillcompiler = ["plugin.yaml", "skills/*/SKILL.md"]

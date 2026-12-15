@@ -1,0 +1,15 @@
+name: skillcompiler
+kind: standalone
+version: "1.0.0"
+manifest_version: 2
+description: Compile typed hybrid skills, reuse validated Python programs and review execution evidence.
+author: SkillCompiler contributors
+license: MIT
+requires_hermes: ">=1.0.4"
+provides_tools: [skill_compile, skill_run, skill_propose, skill_bank]
+provides_hooks: [on_skill_lifecycle, post_tool_call]
+config_schema:
+  automatic_review:
+    type: boolean
+    default: true
+    description: Review new experience and pending proposals during idle periods.
