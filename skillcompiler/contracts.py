@@ -13,6 +13,24 @@ def dump(value):
     return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def load_object(text):
+    """Strict JSON for model and worker replies, including nested objects."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    try:
+        obj = json.loads(text, object_pairs_hook=unique)
+        if type(obj) is not dict:
+            raise ValueError("expected a JSON object")
+        dump(obj).encode("utf-8")  # reject nonfinite numbers and lone surrogates
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    return obj
+
+
 def digest(value):
     return hashlib.sha256(dump(value).encode()).hexdigest()
 

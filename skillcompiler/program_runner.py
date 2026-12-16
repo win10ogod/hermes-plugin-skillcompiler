@@ -9,21 +9,24 @@ import ast
 import builtins
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from types import CodeType, FunctionType
 
 if __name__ == "__main__":
     # -I -S deliberately excludes cwd, the user site and PYTHONPATH.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from contracts import arguments, dump, require
+    from contracts import arguments, dump, load_object, require
 else:
-    from .contracts import arguments, dump, require
+    from .contracts import arguments, dump, load_object, require
 
 CAP = 65536
+ARTIFACT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\.txt")
 ENVIRONMENT = f"json-python-v1/{sys.implementation.name}-{sys.version_info.major}.{sys.version_info.minor}"
 BUILTINS = {name: getattr(builtins, name) for name in (
     "abs all any bool dict enumerate float int isinstance len list max min range "
@@ -92,9 +95,13 @@ def function(source, entry, arity, write=None):
         isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == args.args[-1].arg for n in nodes
     ):
         raise ValueError("check must inspect the output")
-    namespace = {"__builtins__": allowed}
-    exec(compile(tree, "<operation>", "exec"), namespace)
-    call = namespace[fn.name]
+    # Compile just the validated definition. Never execute a module or its
+    # top-level statements. Bind only the function body to the limited builtins.
+    definition = compile(ast.Interactive(body=[fn]), "<operation>", "single", dont_inherit=True)
+    bodies = [c for c in definition.co_consts if isinstance(c, CodeType)]
+    if len(bodies) != 1 or bodies[0].co_name != fn.name:
+        raise ValueError("expected a single operation body")
+    call = FunctionType(bodies[0], {"__builtins__": allowed})
 
     def invoke(values, *extra):
         fields = [values] if expression else values
@@ -121,7 +128,7 @@ def execute(job):
     writes = {}
 
     def stage(name, text):
-        if writes or not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\.txt", name):
+        if writes or not isinstance(name, str) or not ARTIFACT_NAME.fullmatch(name):
             raise ValueError("one simple .txt fixture name required")
         if not isinstance(text, str) or len(text.encode()) > CAP:
             raise ValueError("invalid text or output cap exceeded")
@@ -172,28 +179,35 @@ def execute(job):
     return {"value": value, "writes": writes}
 
 
+def _limit_resources():
+    if os.name != "posix":
+        return
+    try:
+        import resource
+    except ImportError:
+        return
+    # Darwin's virtual address space includes large shared mappings. Do not
+    # apply the Linux address-space ceiling there or raise an inherited limit.
+    memory = 192 * 1024 * 1024
+    limits = {"RLIMIT_CORE": 0, "RLIMIT_DATA": memory}
+    if sys.platform.startswith("linux"):
+        limits["RLIMIT_AS"] = memory
+    for name, cap in limits.items():
+        key = getattr(resource, name, None)
+        if key is None:
+            continue
+        try:
+            soft, hard = resource.getrlimit(key)
+            bound = min([cap] + [n for n in (soft, hard) if n >= 0 and n != resource.RLIM_INFINITY])
+            resource.setrlimit(key, (bound, bound))
+        except (ValueError, OSError, OverflowError):
+            continue
+
+
 def worker():
     try:
-        if os.name == "posix":
-            import resource
-            try:
-                _, core_hard = resource.getrlimit(resource.RLIMIT_CORE)
-                resource.setrlimit(resource.RLIMIT_CORE, (0, 0 if core_hard != 0 else core_hard))
-            except (ValueError, OSError):
-                pass
-            limits = [resource.RLIMIT_DATA] if hasattr(resource, "RLIMIT_DATA") else []
-            if sys.platform.startswith("linux"):
-                limits.append(resource.RLIMIT_AS)
-            for key in limits:
-                try:
-                    soft, hard = resource.getrlimit(key)
-                    bounded = [x for x in (soft, hard) if x >= 0 and x != resource.RLIM_INFINITY]
-                    cap = min([192 * 1024 * 1024] + bounded)
-                    new_hard = hard if (hard < 0 or hard == resource.RLIM_INFINITY) else min(cap, hard)
-                    resource.setrlimit(key, (cap, new_hard))
-                except (ValueError, OSError):
-                    pass
-        result = execute(json.loads(sys.stdin.buffer.read()))
+        _limit_resources()
+        result = execute(load_object(sys.stdin.buffer.read().decode("utf-8")))
         payload = dump(result).encode()
         if len(payload) > CAP:
             raise ValueError("output cap exceeded")
@@ -208,24 +222,43 @@ class Runner:
         self.timeout = timeout
 
     def call(self, op, action, **fields):
+        if (type(self.timeout) not in (int, float) or self.timeout <= 0
+                or self.timeout > 86400 or not math.isfinite(self.timeout)):
+            raise ValueError("worker timeout must be positive and at most one day")
+        verified_writes = any(c.get("writes") for c in op.cases)
         data = dump({"op": op.behavioral(), "action": action,
-                     "verified_writes": any(c.get("writes") for c in op.cases), **fields}).encode()
+                     "verified_writes": verified_writes, **fields}).encode()
         if len(data) > 1024 * 1024:
             raise ValueError("worker input exceeds 1 MiB")
         try:
             with tempfile.TemporaryDirectory(dir=self.directory) as work:
                 proc = subprocess.run(
-                    [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve())],
+                    [sys.executable, "-I", "-S", "-B", "-X", "utf8", str(Path(__file__).resolve())],
                     cwd=work, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={}, timeout=self.timeout, check=False,
                 )
             if proc.returncode or not 0 < len(proc.stdout) <= CAP:
                 raise ValueError("worker exited without a bounded result")
-            reply = json.loads(proc.stdout)
         except subprocess.TimeoutExpired as exc:
             raise ValueError("worker timeout") from exc
+        reply = load_object(proc.stdout.decode("utf-8"))
         if "error" in reply:
-            raise ValueError(reply["error"])
+            raise ValueError(reply["error"] if isinstance(reply["error"], str) else "invalid worker error")
+        keys = {"value"} if action == "validate" else {"value", "writes"}
+        if set(reply) != keys:
+            raise ValueError("invalid worker response")
+        if action in ("validate", "pre"):
+            if reply["value"] is not True:
+                raise ValueError("worker did not confirm validation")
+        else:
+            require(reply["value"], op.output_type)
+        writes = reply.get("writes", {})
+        if not isinstance(writes, dict) or len(writes) > 1:
+            raise ValueError("invalid worker writes")
+        for name, content in writes.items():
+            if (action != "run" or not op.effectful or not verified_writes
+                    or not ARTIFACT_NAME.fullmatch(name) or not isinstance(content, str)):
+                raise ValueError("unexpected effect")
         return reply
 
     def validate(self, op, source=None):
@@ -235,8 +268,6 @@ class Runner:
     def invoke(self, op, source, args):
         reply = self.call(op, "run", source=source, args=args)
         for name, content in reply["writes"].items():
-            if not op.effectful or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\.txt", name):
-                raise ValueError("unexpected effect")
             folder = self.directory / "artifacts"
             folder.mkdir(mode=0o700, exist_ok=True)
             if folder.is_symlink():
