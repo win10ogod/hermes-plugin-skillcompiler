@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .compiler import ModelUnavailable
 from .contracts import dump, nonblank
 from .engine import SkillCompiler
 
@@ -220,7 +221,10 @@ def register_plugin(ctx, skill_path):
         if not ctx.get_config("automatic_review", True):
             return "Automatic review disabled"
         with _open(ctx) as engine:
-            result = engine.gate.review()
+            try:
+                result = engine.gate.review()
+            except (ModelUnavailable, ValueError) as exc:
+                return f"SkillCompiler skipped: {exc}"
             return "SkillCompiler " + result.get("status", result.get("verdict", "reviewed"))
 
     ctx.register_command("skillc", slash, description="Compile and run hybrid skills",

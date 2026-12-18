@@ -40,16 +40,38 @@ def _visible_reply(text):
         end = re.search(r"</think\s*>", text, re.IGNORECASE)
         if end is None:
             return ""
-        text = text[end.end():].lstrip()
-    return text.strip()
+        text = text[end.end():].lstrip(" \r\n\t")
+    return text.strip(" \r\n\t")
+
+
+def _escape_json_string_controls(raw):
+    """Escape only raw line breaks and tabs in strings, leaving JSON escapes intact."""
+    controls = {"\n": r"\n", "\r": r"\r", "\t": r"\t"}
+    result = []
+    in_string = escaped = False
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif char == '"':
+            in_string = not in_string
+        elif in_string and char == "\\":
+            escaped = True
+        elif in_string and char in controls:
+            char = controls[char]
+        result.append(char)
+    return "".join(result)
 
 
 def object_reply(text):
     if isinstance(text, dict):
         text = dump(text)
     text = _visible_reply(nonblank(text, "model reply"))
-    fence = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", text, re.IGNORECASE | re.DOTALL)
-    return load_object(fence[1] if fence else text)
+    flags = re.IGNORECASE | re.DOTALL
+    fence = re.fullmatch(r"```(?:json)?(.*)```", text, flags)
+    # A fence inside a JSON value is content, not a wrapper.
+    if not fence and not text.startswith(("{", "[", '"')):
+        fence = re.search(r"```json(.*?)```", text, flags)
+    return load_object(_escape_json_string_controls(fence[1] if fence else text))
 
 
 class ModelUnavailable(RuntimeError):

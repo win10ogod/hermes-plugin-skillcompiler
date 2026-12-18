@@ -1,7 +1,7 @@
 import unittest
 
 from skillcompiler import OperationContract, merge, mergeable, validate_dag
-from skillcompiler.contracts import rank, require
+from skillcompiler.contracts import load_object, rank, require
 from skillcompiler.compiler import object_reply
 from support import Case, agent, plan, program, trim
 
@@ -39,6 +39,27 @@ class Contracts(unittest.TestCase):
         for s in ('{"a":1,"a":2}', '["guess"]', 'a', '{"a":NaN}'):
             with self.assertRaises(ValueError):
                 object_reply(s)
+
+    def test_raw_string_whitespace_is_model_only(self):
+        reply = '{\n\t"text": "2\\"\npath\\\\\n\tend\r\n",\r"n": 1\n}'
+        self.assertEqual(object_reply(reply), {"text": '2"\npath\\\n\tend\r\n', "n": 1})
+        for char in "\n\r\t":
+            with self.subTest(char=char), self.assertRaises(ValueError):
+                load_object('{"text":"a' + char + 'b"}')
+
+    def test_model_rejects_other_raw_controls_and_nested_duplicate_keys(self):
+        for code in range(32):
+            if chr(code) not in "\n\r\t":
+                with self.subTest(code=code), self.assertRaises(ValueError):
+                    object_reply('{"text":"a' + chr(code) + 'b"}')
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            object_reply('{"nested":{"a":"one\ntwo","a":2}}')
+
+    def test_model_json_fences(self):
+        reply = 'Here is the result.\n```json\n{"text":"a\nb"}\n```\nDone.'
+        self.assertEqual(object_reply(reply), {"text": "a\nb"})
+        self.assertEqual(object_reply('```\n{"a":1}\n```'), {"a": 1})
+        self.assertEqual(object_reply('{"text":"```json{}```"}'), {"text": "```json{}```"})
 
 
 class Compilation(Case):

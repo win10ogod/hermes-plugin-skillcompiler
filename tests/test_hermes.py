@@ -131,6 +131,21 @@ class Integration(Case):
         for event, fields in ctx.events:
             self.assertEqual(set(fields), set(expected[event].split()))
 
+    def test_idle_skips_bad_or_unavailable_replies_and_retries(self):
+        ctx = self.ctx
+        ctx.call("skill_compile", name="tone", content=plan(agent()))
+        pause = ctx.call("skill_run", name="tone", input="hello")
+        ctx.call("skill_run", name="tone", action="resume", checkpoint=pause["checkpoint"], input="friendly")
+
+        ctx.script.answers = ["not JSON", None, {"op": "none"}]
+        for reply in ("malformed", "unavailable"):
+            with self.subTest(reply=reply):
+                result = ctx.idle(None)
+                self.assertIsInstance(result, str)
+                self.assertTrue(result.startswith("SkillCompiler skipped: "))
+        self.assertIn("reviewed", ctx.idle(None))
+        self.assertEqual([purpose for purpose, _ in ctx.script.calls], ["skill-review"] * 3)
+
     def test_catalog_compilation_reads_only_located_skill(self):
         skill = self.folder / "sample" / "SKILL.md"
         skill.parent.mkdir()
